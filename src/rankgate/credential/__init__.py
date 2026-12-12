@@ -1,0 +1,1 @@
+"""Ranking release credentials."""

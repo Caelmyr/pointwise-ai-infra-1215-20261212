@@ -1,0 +1,1 @@
+"""Sealed reranking evidence snapshots."""
