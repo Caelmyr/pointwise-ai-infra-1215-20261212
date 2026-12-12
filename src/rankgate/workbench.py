@@ -1,6 +1,8 @@
 """Recommender release operations shared by CLI and HTTP."""
 
-from rankgate.credential.service import global_release
+from rankgate.credential import policy as release_policy
+from rankgate.credential.service import partial as partial_state
+from rankgate.credential.service import policy_release
 from rankgate.intake.contracts import digest, integer, key, object_fields
 from rankgate.intake.service import configure as configure_experiment
 from rankgate.intake.service import receive, record_key
@@ -8,6 +10,9 @@ from rankgate.ledger.service import Ledger
 from rankgate.routing.service import resolve
 from rankgate.snapshot.service import build as build_snapshot
 from rankgate.snapshot.service import summary as snapshot_summary
+
+# Present only to produce an explicit error instead of "unexpected fields".
+POLICY_FIELDS = {"policy", "strategy", "mode", "partial"}
 
 
 def required(raw, *names):
@@ -54,16 +59,22 @@ def snapshot(state, raw):
     record = build_snapshot(
         state.must_configure(), list(state.receipts.values()),
         raw["model"], raw["evidence_generation"])
-    state.snapshots[record["digest"]] = record
+    state.record_snapshot(record)
     return {
         "digest": record["digest"],
         "summary": snapshot_summary(record),
         "coverage": record["coverage"],
+        "policy": release_policy.describe(record, state.must_configure()),
     }
 
 
 def release(state, raw):
+    if isinstance(raw, dict) and raw.keys() & POLICY_FIELDS:
+        raise ValueError(
+            "release policy is fixed by the deployment and cannot be selected "
+            "per request")
     required(raw, "request", "snapshot")
+    config = state.must_configure()
     request = key(raw["request"], "request")
     fingerprint = digest({"snapshot": raw["snapshot"]})
     prior = state.requests.get(request)
@@ -74,15 +85,41 @@ def release(state, raw):
     record = state.snapshots.get(raw["snapshot"])
     if record is None:
         raise ValueError("unknown evidence snapshot")
+    if state.current_snapshots.get(
+            f"{record['model']}:{record['generation']}") != record["digest"]:
+        raise ValueError(
+            "release requires the current evidence snapshot for that model")
+    current = build_snapshot(
+        config, list(state.receipts.values()),
+        record["model"], record["generation"])
+    if current["digest"] != record["digest"]:
+        raise ValueError(
+            "release requires the current evidence snapshot; receipts changed "
+            "after this snapshot was sealed")
     supersedes = state.active.get(record["experiment"])
-    credential = global_release(
-        record, state.must_configure(), request, supersedes=supersedes)
+    baseline_snapshot = state.baseline_snapshot()
+    credential = policy_release(
+        record, config, request, supersedes=supersedes,
+        baseline_snapshot=baseline_snapshot)
+    decision = "release" if record["coverage"]["ready"] else "canary"
+    if decision == "canary":
+        # A canary credential is still a release, but we keep a durable record
+        # of which cohorts remain on the baseline and what evidence is missing.
+        held = partial_state(
+            record, config, decision="canary", active=supersedes,
+            baseline_snapshot=baseline_snapshot)
+        state.record_partial({**held, "credential": credential["digest"]})
     state.credentials[credential["digest"]] = credential
     state.active[record["experiment"]] = credential["digest"]
+    if supersedes is not None:
+        state.retire_superseded_holds(supersedes, credential["digest"])
     result = {
         "request": request,
         "credential": credential,
         "supersedes": supersedes,
+        "decision": decision,
+        "policy": release_policy.describe(record, config),
+        "hold": state.holds.get(record["digest"]),
     }
     state.requests[request] = {
         "fingerprint": fingerprint,
@@ -100,6 +137,10 @@ def route(state, raw):
         "cohort": raw["cohort"],
         "model": model,
         "snapshot": credential["snapshot"],
+        "scope": credential["scope"],
+        "policy": credential.get("policy", "global"),
+        "evidence": credential.get("evidence", {}).get("cohorts", {}).get(
+            raw["cohort"]),
     }
 
 
@@ -111,7 +152,7 @@ class Workbench:
         "release": release,
     }
     READS = {"status", "active", "evidence", "route", "receipts",
-             "history", "integrity"}
+             "history", "integrity", "hold"}
 
     def __init__(self, database):
         self.ledger = Ledger(database)
@@ -147,6 +188,14 @@ class Workbench:
         if action == "history":
             object_fields(data, set(), {"after", "limit"})
             return self.ledger.history(**data)
+        if action == "hold":
+            object_fields(data, set(), {"snapshot"})
+            if "snapshot" in data:
+                record = state.holds.get(data["snapshot"])
+                if record is None:
+                    raise ValueError("unknown hold record")
+                return record
+            return state.hold_history()
         if action == "integrity":
             object_fields(data, set())
             return state.integrity_check()

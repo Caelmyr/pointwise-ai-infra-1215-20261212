@@ -15,20 +15,25 @@ class TestWorkbench(WorkbenchTest):
         self.assertEqual(restarted.execute("active", {}),
                          release["credential"])
 
-    def test_partial_candidate_release_preserves_baseline(self):
+    def test_partial_candidate_release_switches_only_complete_cohorts(self):
         _, release = self.baseline()
-        partial = self.send("snapshot", model="v18", evidence_generation=2) \
-            if False else None
         for index in range(2):
             self.send("upload", receipt=self._receipt(
                 "east", index * 5, 5, 100, shard=f"east-{index}"))
         self.send("upload", receipt=self._receipt(
             "west", 10000, 4, 80, shard="west-0"))
         partial = self.send("snapshot", model="v18", evidence_generation=2)
-        with self.assertRaisesRegex(ValueError, "complete cohort"):
-            self.send("release", request="candidate",
-                      snapshot=partial["digest"])
-        self.assertEqual(self.send("active"), release["credential"])
+        result = self.send("release", request="candidate",
+                           snapshot=partial["digest"])
+        self.assertEqual(result["credential"]["scope"], "cohort")
+        self.assertEqual(result["credential"]["model_map"]["mapping"],
+                         {"east": "v18", "west": "v17"})
+        self.assertEqual(result["supersedes"], release["credential"]["digest"])
+        restarted = Workbench(self.path)
+        self.assertEqual(
+            restarted.execute("route", {"cohort": "east"})["model"], "v18")
+        self.assertEqual(
+            restarted.execute("route", {"cohort": "west"})["model"], "v17")
 
     def test_release_replay_is_idempotent(self):
         _, release = self.baseline()

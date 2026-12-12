@@ -64,21 +64,35 @@ def demo(workbench):
     send("upload", receipt=receipt(
         "west", "v18", 2, "shard-0", 100000, 4000, 80))
     candidate = send("snapshot", model="v18", evidence_generation=2)
-    release_error = None
-    try:
-        send("release", request="candidate-v18",
-             snapshot=candidate["digest"])
-    except ValueError as error:
-        release_error = str(error)
+    canary = send("release", request="candidate-v18",
+                  snapshot=candidate["digest"])
+    hold_before = workbench.execute("hold", {})
     restarted = Workbench(workbench.ledger.storage.path)
+    # Complete west evidence, then a full release replaces the canary.
+    send("upload", receipt=receipt(
+        "west", "v18", 2, "shard-1", 104000, 6000, 80))
+    complete = send("snapshot", model="v18", evidence_generation=2)
+    promoted = send("release", request="candidate-v18-complete",
+                    snapshot=complete["digest"])
+    hold_after = workbench.execute("hold", {})
+    restart_full = Workbench(workbench.ledger.storage.path)
     return {
+        "policy": canary["policy"]["policy"],
         "baseline_snapshot": baseline_snapshot,
         "baseline_release": baseline_release,
         "candidate_snapshot": candidate,
-        "candidate_release_error": release_error,
+        "candidate_decision": canary["decision"],
+        "canary_model_map": canary["credential"]["model_map"]["mapping"],
+        "canary_evidence": canary["credential"]["evidence"],
+        "hold_before": hold_before,
+        "hold_after_promotion": hold_after,
         "restart_active": restarted.execute("active", {}),
         "east_route": restarted.execute("route", {"cohort": "east"}),
         "west_route": restarted.execute("route", {"cohort": "west"}),
+        "promoted_decision": promoted["decision"],
+        "promoted_model_map": promoted["credential"]["model_map"]["mapping"],
+        "full_east_route": restart_full.execute("route", {"cohort": "east"}),
+        "full_west_route": restart_full.execute("route", {"cohort": "west"}),
     }
 
 
